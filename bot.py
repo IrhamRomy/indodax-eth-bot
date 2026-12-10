@@ -17,6 +17,15 @@ Safety:
   the same day can't trade twice.
 - MAX_TRADE_IDR caps each single order. Coins outside COINS are never touched.
 
+Shared account with the local intraday bot (BOT_SHARE < 1, e.g. 0.5 = 50:50):
+- This bot manages BOT_SHARE of the whole Indodax account (rupiah + coins): every target
+  weight is multiplied by BOT_SHARE, so at most BOT_SHARE of the account is ever in coins
+  and the rest stays rupiah for the intraday bot.
+- The intraday bot trades only inside INTRADAY_WINDOW_WIB (default 07:00-15:45, Mon-Fri)
+  and sells everything by 15:30 WIB. This bot never trades inside that window, so when it
+  runs all coins in the account are its own. A run inside the window only logs signals.
+- BOT_SHARE = 1 (default in code): old behaviour, the whole account and no window guard.
+
 ML sleeve (ml/shadow.py, the LightGBM model from quant-paper-trial):
 - ML_WEIGHT = 0 (default): shadow mode. The ML signal is computed and logged with the
   orders it *would* place (ML alone and a 50:50 blend), but only TSMOM trades.
@@ -36,7 +45,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 
 BASE = "https://indodax.com"
@@ -52,6 +61,10 @@ MAX_TRADE_IDR = int(os.environ.get("MAX_TRADE_IDR", "1000000"))
 ML_WEIGHT = float(os.environ.get("ML_WEIGHT", "0") or 0)  # 0 = ML in shadow mode (logged, never traded)
 if not 0.0 <= ML_WEIGHT <= 1.0:
     raise SystemExit(f"ML_WEIGHT must be between 0 and 1, got {ML_WEIGHT}")
+BOT_SHARE = float(os.environ.get("BOT_SHARE", "1") or 1)   # share of the account this bot manages
+if not 0.0 < BOT_SHARE <= 1.0:
+    raise SystemExit(f"BOT_SHARE must be in (0, 1], got {BOT_SHARE}")
+INTRADAY_WINDOW_WIB = os.environ.get("INTRADAY_WINDOW_WIB", "07:00-15:45") or "07:00-15:45"
 MAX_SPREAD = 0.01
 MIN_VOL30_IDR = float(os.environ.get("MIN_VOL30_IDR", "300000000"))  # safety guard: 30-day median IDR volume
 STABLE_PREFIXES = ("usd", "idr", "eur")
@@ -112,6 +125,19 @@ def private(method: str, key: str, secret: str, **params) -> dict:
     if not isinstance(res, dict) or res.get("success") != 1:
         raise RuntimeError(f"Indodax {method} failed: {res}")
     return res["return"]
+
+
+def in_intraday_window(ts: float, window: str = INTRADAY_WINDOW_WIB) -> bool:
+    """True on Mon-Fri inside the intraday bot's window (WIB = UTC+7, no daylight saving)."""
+    wib = datetime.fromtimestamp(ts, timezone(timedelta(hours=7)))
+    a, b = window.split("-")
+    start = int(a.split(":")[0]) * 60 + int(a.split(":")[1])
+    end = int(b.split(":")[0]) * 60 + int(b.split(":")[1])
+    return wib.weekday() < 5 and start <= wib.hour * 60 + wib.minute < end
+
+
+def scale(t: dict[str, float], share: float) -> dict[str, float]:
+    return {c: w * share for c, w in t.items()}
 
 
 # ---------------------------------------------------------------- strategy (pure functions)
@@ -329,7 +355,7 @@ def main() -> int:
     RECORD.clear()  # one record per run (also keeps tests independent)
     log(f"### Run {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC — mode: {'LIVE' if live else 'DRY RUN'}")
     RECORD.update(time=datetime.now(timezone.utc).isoformat(timespec="seconds"), live=live,
-                  ml_weight=ML_WEIGHT, coins={}, orders_sent=[])
+                  ml_weight=ML_WEIGHT, bot_share=BOT_SHARE, coins={}, orders_sent=[])
 
     pairs = {p["id"]: p for p in public("/api/pairs")}
     tickers = public("/api/summaries")["tickers"]
@@ -404,6 +430,14 @@ def main() -> int:
     targets = blend(tsmom, ml, ML_WEIGHT) if (ml is not None and ML_WEIGHT > 0) else tsmom
     log("**Trading target:** " + fmt_weights(targets))
     RECORD["trading_target"] = targets
+    if BOT_SHARE < 1:
+        log(f"Shared account: this bot manages {BOT_SHARE:.0%} of the Indodax account; the rest is the "
+            f"intraday bot's. Account-level target: " + fmt_weights(scale(targets, BOT_SHARE)))
+        if in_intraday_window(now):
+            RECORD["skipped"] = f"inside the intraday bot's window ({INTRADAY_WINDOW_WIB} WIB, Mon-Fri)"
+            log(f"Inside the intraday bot's trading window ({INTRADAY_WINDOW_WIB} WIB, Mon-Fri) → "
+                "no orders this run; signals logged only.")
+            return 0
 
     if not key or not secret:
         log("No API key set — signals only.")
@@ -417,24 +451,29 @@ def main() -> int:
         RECORD["warnings"] = [f"holding {c.upper()} but it could not be traded today "
                               f"({RECORD['coins'].get(c, {}).get('status', 'not listed / delisted')})" for c in stuck]
         log("**WARNING:** " + "; ".join(RECORD["warnings"]) + ". Check Indodax announcements (delisting?).")
+    now_w = {c: float(holdings[c]) * bids[c] / equity for c in bids} if equity > 0 else {}
+    sleeve_w = scale(now_w, 1 / BOT_SHARE)  # weights within this bot's share (comparable to its targets)
     if public_log():
-        now_w = {c: float(holdings[c]) * bids[c] / equity for c in bids} if equity > 0 else {}
-        log("Current holdings (public log: weights only): " + fmt_weights(now_w))
-        RECORD.update(live_weights=now_w, live_invested=sum(now_w.values()))
+        log("Current holdings, share of this bot's capital (public log: weights only): " + fmt_weights(sleeve_w))
+        RECORD.update(live_weights=sleeve_w, live_invested=sum(sleeve_w.values()),
+                      account_invested=sum(now_w.values()))
     else:
-        log(f"Equity managed by bot ≈ Rp{equity:,.0f} (free rupiah Rp{idr_free:,.0f} + {held})")
-        RECORD.update(equity=equity, idr_free=idr_free, holdings={c: str(q) for c, q in holdings.items() if q > 0})
+        log(f"Account equity ≈ Rp{equity:,.0f} (free rupiah Rp{idr_free:,.0f} + {held}); "
+            f"this bot manages {BOT_SHARE:.0%} ≈ Rp{equity * BOT_SHARE:,.0f}")
+        RECORD.update(equity=equity * BOT_SHARE, account_equity=equity, idr_free=idr_free,
+                      live_invested=sum(sleeve_w.values()),
+                      holdings={c: str(q) for c, q in holdings.items() if q > 0})
 
     if ml is not None and ML_WEIGHT == 0:
         for name, t in (("ML alone", ml), ("50:50 TSMOM+ML", blend(tsmom, ml, 0.5))):
-            s_, b_ = plan_orders(t, holdings, bids, idr_free, mins)
+            s_, b_ = plan_orders(scale(t, BOT_SHARE), holdings, bids, idr_free, mins)
             freed = sum(float(o[o["coin"]]) * bids[o["coin"]] for o in s_)
             would = s_ + size_buys(b_, idr_free + freed)
             pub = equity if public_log() else None
             RECORD.setdefault("shadow_orders", {})[name] = describe(would, bids, pub) if pub else would
             log(f"Shadow — {name} would place: {describe(would, bids, pub)}")
 
-    sells, buys = plan_orders(targets, holdings, bids, idr_free, mins)
+    sells, buys = plan_orders(scale(targets, BOT_SHARE), holdings, bids, idr_free, mins)
     if not sells and not buys:
         log("Within the no-trade band (or below Indodax minimums). No trade today.")
         return 0

@@ -296,6 +296,50 @@ class TestMLSleeve(unittest.TestCase):
         self.assertEqual(sent, [])
 
 
+class TestSharedAccount(unittest.TestCase):
+    """BOT_SHARE < 1: 50:50 with the local intraday bot on the same Indodax account."""
+
+    @staticmethod
+    def wib(y, mo, d, h, mi):
+        from datetime import datetime, timedelta, timezone
+        return datetime(y, mo, d, h, mi, tzinfo=timezone(timedelta(hours=7))).timestamp()
+
+    def test_window(self):
+        w = self.wib
+        self.assertTrue(bot.in_intraday_window(w(2026, 12, 10, 7, 0)))    # Thu 07:00
+        self.assertTrue(bot.in_intraday_window(w(2026, 12, 10, 15, 44)))
+        self.assertFalse(bot.in_intraday_window(w(2026, 12, 10, 15, 45)))
+        self.assertFalse(bot.in_intraday_window(w(2026, 12, 10, 6, 59)))
+        self.assertFalse(bot.in_intraday_window(w(2026, 12, 12, 10, 0)))  # Saturday
+
+    def _buys(self, share, window):
+        sent = []
+        fake = TestMainFlow.make_fake_http(TestMainFlow.mixed, {"idr": 1_000_000}, sent)
+        with mock.patch.object(bot, "BOT_SHARE", share), \
+                mock.patch.object(bot, "in_intraday_window", lambda ts, *a: window):
+            trades = TestMainFlow._run_with(self, fake, sent, True)
+        return {t.split("pair=")[1].split("&")[0]: int(t.split("idr=")[1].split("&")[0]) for t in trades}, bot.RECORD
+
+    def test_half_share_buys_half(self):
+        full, _ = self._buys(1.0, False)
+        half, rec = self._buys(0.5, False)
+        self.assertEqual(sorted(full), ["btc_idr", "sol_idr"])
+        self.assertEqual(sorted(half), sorted(full))
+        for k in full:
+            self.assertAlmostEqual(half[k] / full[k], 0.5, delta=0.01)
+        self.assertEqual(rec["bot_share"], 0.5)
+
+    def test_no_trades_inside_intraday_window(self):
+        half, rec = self._buys(0.5, True)
+        self.assertEqual(half, {})
+        self.assertIn("intraday", rec["skipped"])
+        self.assertIn("tsmom_target", rec)  # signals still recorded for the shadow ledger
+
+    def test_full_share_ignores_window(self):
+        full, _ = self._buys(1.0, True)
+        self.assertTrue(full)
+
+
 if __name__ == "__main__":
     unittest.main()
 

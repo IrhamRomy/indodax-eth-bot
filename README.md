@@ -1,6 +1,6 @@
 # indodax-eth-bot (multi-coin momentum)
 
-Small live-trading bot for **Indodax IDR markets**, run once a day (11:07 WIB) by GitHub Actions.
+Small live-trading bot for **Indodax IDR markets**, run once a day (16:07 WIB) by GitHub Actions.
 Default coins: **BTC, ETH, SOL, XRP, DOGE** (the most liquid majors on Indodax).
 
 ## The rule (same as the TSMOM strategy in `quant-paper-trial`)
@@ -58,7 +58,18 @@ research/PREREGISTERED_shadow_rules_verdict.md.
 ## How much to deposit
 Indodax's minimum order is Rp10,000. A typical position is 10–18% of the account and a re-size is ~half of that,
 so below ~**Rp500,000** many adjustments are too small to place. Rp1,000,000+ works smoothly.
-The bot treats **all free rupiah** in the Indodax account as its money — keep savings elsewhere.
+The bot manages `BOT_SHARE` of the whole Indodax account (rupiah + coins) — keep savings elsewhere.
+
+## 50:50 with the local intraday bot (from 2026-12-11)
+- `BOT_SHARE` = **0.5** (workflow default; repo variable `BOT_SHARE` overrides, `1` = whole account).
+  Every target is multiplied by 0.5, so at most half the account is ever in this bot's coins; the other
+  half stays rupiah for the intraday bot that runs on Romy's laptop/phone (`indodax-intraday`, not in this repo).
+- The intraday bot trades Mon–Fri 07:00–15:30 WIB and sells everything by 15:30. This bot **never trades
+  Mon–Fri 07:00–15:45 WIB** (`INTRADAY_WINDOW_WIB`), so when it trades, every coin in the account is its own.
+  A run inside the window logs signals only (`"skipped"` in RESULT_JSON).
+- Schedule moved from 04:07 to **09:07 UTC (16:07 WIB)**. GitHub's delay keeps it inside the same UTC day.
+- `live_invested` / `live_weights` are now shares of this bot's half (comparable to the TSMOM shadow line);
+  `account_invested` is the share of the whole account.
 Coins not in `COINS` are never touched.
 
 ## Safety design

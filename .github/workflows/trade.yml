@@ -2,7 +2,7 @@ name: daily-trade
 
 on:
   schedule:
-    - cron: "7 4 * * *"   # 04:07 UTC = 11:07 WIB, once a day (just after the ML decision bar closes)
+    - cron: "7 9 * * *"   # 09:07 UTC = 16:07 WIB, once a day: after the local intraday bot is flat (15:30 WIB)
   workflow_dispatch: {}     # "Run workflow" button for manual tests
 
 permissions:
@@ -40,6 +40,10 @@ jobs:
           ML_WEIGHT: ${{ vars.ML_WEIGHT || '0' }}
           MAX_TRADE_IDR: ${{ vars.MAX_TRADE_IDR || '1000000' }}
           COINS: ${{ vars.COINS || 'btc,eth,sol,xrp,doge' }}
+          # 50:50 with the local intraday bot: this bot manages half of the account and never
+          # trades Mon-Fri 07:00-15:45 WIB. Set repo variable BOT_SHARE=1 to manage the whole account.
+          BOT_SHARE: ${{ vars.BOT_SHARE || '0.5' }}
+          INTRADAY_WINDOW_WIB: ${{ vars.INTRADAY_WINDOW_WIB || '07:00-15:45' }}
           # Redacts balances, coin amounts and raw order responses while the repo is public.
           # Set the repo variable PUBLIC_LOG=false only after the repo is made private.
           PUBLIC_LOG: ${{ vars.PUBLIC_LOG || 'true' }}
